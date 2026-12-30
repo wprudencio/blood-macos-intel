@@ -1,0 +1,5 @@
+.DS_Store
+build/
+*.tar.gz
+sdk/
+cache/

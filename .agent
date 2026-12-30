@@ -1,0 +1,12 @@
+# Agent instructions
+
+The agent instructions for this repository live in [AGENTS.md](AGENTS.md).
+Read `AGENTS.md` before building or modifying anything here.
+
+Quick summary:
+
+- Build with `./scripts/build-in-docker.sh <blood-project-dir> <output-binary> [entry]`.
+- Docker is the Linux build host only; the resulting Mach-O x86_64 binary runs natively on the
+  Intel Mac (macOS 13).
+- Keep this repo generic: no application-specific names or artifacts.
+- See `AGENTS.md` for build internals, constraints, and the verification checklist.
