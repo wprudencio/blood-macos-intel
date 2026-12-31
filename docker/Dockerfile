@@ -2,10 +2,13 @@ FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 
+# Clang 20 is required for C23 `#embed`, which several modern Blood packages and
+# Objective-C/C sources use. The default Ubuntu clang (18 at the time of writing)
+# cannot compile those.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        clang \
-        lld \
+        clang-20 \
+        lld-20 \
         ca-certificates \
         curl \
         git \

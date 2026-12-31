@@ -9,21 +9,32 @@
 # Environment overrides:
 #   BLOOD_VERSION       Blood release version (default: 0.0.26)
 #   BLOOD_SEED_SHA256   expected sha256 of the Linux x86_64 seed tarball
+#                       (defaults to the known 0.0.26 checksum)
 #   BLOOD_BUILD_DIR     scratch/cache directory (default: <repo>/build)
 #   BLOOD_DOCKER_IMAGE  Docker image tag (default: blood-macos-x64-builder)
 #   BLOOD_SDK_SRC       macOS SDK directory (default: xcrun --sdk macosx --show-sdk-path)
-#   BLOOD_MIN_MACOS     patched LC_BUILD_VERSION minos (default: 13.0)
-#   BLOOD_SDK_VERSION   patched LC_BUILD_VERSION sdk (default: 13.3)
+#   BLOOD_MIN_MACOS     deployment target/minos (default: 13.0)
+#   BLOOD_SDK_VERSION   SDK version written by the Mach-O patch script (default: 13.3)
+#   BLOOD_JOBS          compiler jobs inside the container (default: 2; raise with more RAM)
+#   BLOOD_CPU           optional BLOOD_CPU value passed to the Blood compiler
+#   BLOOD_STRICT_AVAILABILITY  set 1 to keep unguarded-availability-new errors
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 BLOOD_VERSION="${BLOOD_VERSION:-0.0.26}"
-BLOOD_SEED_SHA256="${BLOOD_SEED_SHA256:-48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6}"
+if [[ -z "${BLOOD_SEED_SHA256+x}" ]]; then
+    if [[ "$BLOOD_VERSION" == "0.0.26" ]]; then
+        BLOOD_SEED_SHA256="48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
+    else
+        BLOOD_SEED_SHA256=""
+    fi
+fi
 BUILD_DIR="${BLOOD_BUILD_DIR:-$ROOT/build}"
 IMAGE="${BLOOD_DOCKER_IMAGE:-blood-macos-x64-builder}"
 MIN_OS="${BLOOD_MIN_MACOS:-13.0}"
 SDK_VERSION="${BLOOD_SDK_VERSION:-13.3}"
+JOBS="${BLOOD_JOBS:-2}"
 
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
@@ -52,7 +63,7 @@ if [[ -z "$SDK_SRC" ]]; then
     SDK_SRC="$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)"
 fi
 [[ -n "$SDK_SRC" && -d "$SDK_SRC" ]] ||
-    die "macOS SDK not found; install Xcode Command Line Tools or set BLOOD_SDK_SRC"
+    die "macOS SDK not found; install Xcode Command Line Tools, run scripts/fetch-macos-sdk.sh, or set BLOOD_SDK_SRC"
 SDK_SRC="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$SDK_SRC")"
 
 mkdir -p "$BUILD_DIR" "$BUILD_DIR/toolchain" "$BUILD_DIR/cache" "$BUILD_DIR/out"
@@ -75,6 +86,8 @@ if [[ ! -x "$BUILD_DIR/toolchain/blood" ]]; then
         actual="$(shasum -a 256 "$tarball" | awk '{print $1}')"
         [[ "$actual" == "$BLOOD_SEED_SHA256" ]] ||
             die "seed checksum mismatch: got $actual, expected $BLOOD_SEED_SHA256"
+    else
+        echo "==> warning: BLOOD_SEED_SHA256 is empty; skipping seed checksum verification"
     fi
     tar xzf "$tarball" -C "$BUILD_DIR/toolchain"
 fi
@@ -85,7 +98,8 @@ cp "$ROOT/shim/macos13_shim.c" "$BUILD_DIR/macos13_shim.c"
 cp "$ROOT/scripts/clang-wrap.sh" "$BUILD_DIR/clang-wrap"
 chmod +x "$BUILD_DIR/clang-wrap"
 
-if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+if ! docker image inspect "$IMAGE" >/dev/null 2>&1 ||
+   ! docker run --rm "$IMAGE" test -x /usr/bin/clang-20 >/dev/null 2>&1; then
     echo "==> building Docker image $IMAGE"
     docker build -t "$IMAGE" "$ROOT/docker"
 fi
@@ -94,37 +108,47 @@ echo "==> compiling compatibility shim"
 docker run --rm \
     -v "$BUILD_DIR:/work" -w /work \
     "$IMAGE" \
-    clang-18 --target="x86_64-apple-macosx${MIN_OS}" \
+    clang-20 --target="x86_64-apple-macosx${MIN_OS}" \
         -isysroot /work/sdk -O2 \
         -c /work/macos13_shim.c -o /work/macos13_shim.o
 
 # --- Build -------------------------------------------------------------------
 echo "==> building Blood project for macos-x64: $PROJECT"
 rm -f "$BUILD_DIR/out/$OUT_NAME"
-docker run --rm \
-    -v "$BUILD_DIR:/work" \
-    -v "$PROJECT:/work/project" \
-    -v "$BUILD_DIR/cache:/root/.cache/blood" \
-    -w /work/project \
-    -e HOME=/root \
-    -e BLOOD_DIRECT_LD=0 \
-    -e BLOOD_CC=/work/clang-wrap \
-    -e BLOOD_SDK_PATH=/work/sdk \
-    -e BLOOD_SHIM_OBJ=/work/macos13_shim.o \
-    -e BLOOD_REAL_CLANG=/usr/bin/clang-18 \
-    -e ENTRY="$ENTRY" \
-    -e OUT_NAME="$OUT_NAME" \
-    "$IMAGE" \
-    bash -euc '
-        if [[ -f package.lock || -f workspace.lock ]]; then
-            /work/toolchain/blood pkg fetch
-        fi
-        if [[ -n "${ENTRY:-}" ]]; then
-            /work/toolchain/blood build --target macos-x64 "$ENTRY" -o "/work/out/$OUT_NAME"
-        else
-            /work/toolchain/blood build --target macos-x64 -o "/work/out/$OUT_NAME"
-        fi
-    '
+docker_args=(
+    --rm
+    -v "$BUILD_DIR:/work"
+    -v "$PROJECT:/work/project"
+    -w /work/project
+    -e HOME=/root
+    -e BLOOD_CACHE_DIR=/work/cache
+    -e BLOOD_CC=/work/clang-wrap
+    # Put the SDK under /usr/local/include so Blood 0.0.25+'s external-package
+    # confinement treats SDK headers as allowed system headers.
+    -v "$BUILD_DIR/sdk:/usr/local/include/macsdk:ro"
+    -e BLOOD_SDK_PATH=/usr/local/include/macsdk
+    -e BLOOD_SHIM_OBJ=/work/macos13_shim.o
+    -e BLOOD_DEPLOY_TARGET="x86_64-apple-macosx${MIN_OS}"
+    -e BLOOD_JOBS="$JOBS"
+    -e ENTRY="$ENTRY"
+    -e OUT_NAME="$OUT_NAME"
+)
+if [[ -n "${BLOOD_CPU:-}" ]]; then
+    docker_args+=(-e BLOOD_CPU="$BLOOD_CPU")
+fi
+if [[ "${BLOOD_STRICT_AVAILABILITY:-0}" == "1" ]]; then
+    docker_args+=(-e BLOOD_STRICT_AVAILABILITY=1)
+fi
+docker run "${docker_args[@]}" "$IMAGE" bash -euc '
+    if [[ -f package.lock || -f workspace.lock ]]; then
+        /work/toolchain/blood pkg fetch
+    fi
+    if [[ -n "${ENTRY:-}" ]]; then
+        /work/toolchain/blood build --target macos-x64 "$ENTRY" -o "/work/out/$OUT_NAME"
+    else
+        /work/toolchain/blood build --target macos-x64 -o "/work/out/$OUT_NAME"
+    fi
+'
 
 [[ -f "$BUILD_DIR/out/$OUT_NAME" ]] || die "build did not produce $BUILD_DIR/out/$OUT_NAME"
 

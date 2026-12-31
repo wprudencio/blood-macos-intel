@@ -1,85 +1,86 @@
 # Improvement plan
 
-Status of the current workaround in `main`, and ideas to make it cleaner and more robust.
+Status of the workaround in `main`, and ideas to make it cleaner and more robust.
 
 ## Current state
 
-- [x] Cross-compile Blood 0.0.26 programs for `macos-x64` from a Linux Docker build host
-- [x] Link against the local `MacOSX13.3.sdk` with Clang 18 + `ld64.lld`
+- [x] Cross-compile Blood programs for `macos-x64` from a Linux Docker build host
+- [x] Build image on Ubuntu 24.04 with Clang 20 + LLD 20 (C23 `#embed` support)
+- [x] Automatic local SDK staging; optional `scripts/fetch-macos-sdk.sh` for MacOSX15.0 SDK
+- [x] Link against local `MacOSX13.3.sdk` or newer SDK with `ld64.lld`
 - [x] Shim `os_sync_*` wait/wake APIs with `__ulock_wait2` / `__ulock_wake`
-- [x] Patch `LC_BUILD_VERSION` from `minos 15.0` to `13.0`
-- [x] Ad-hoc codesign output on the Mac
-- [x] Minimal `examples/hello` smoke test
-- [x] End-to-end test of the `build-in-docker.sh` script (bundled `examples/hello` builds and runs natively)
-- [ ] Stress test threaded/sync primitives on macOS 13 hardware
-- [ ] Document exact failure modes when a program uses other macOS 14.4+ APIs
+- [x] Shim `__isPlatformVersionAtLeast` for clang `@available()` lowering
+- [x] Rewrite target triple to macOS 13.0 in clang wrapper; patch Mach-O minos/sdk as fallback
+- [x] Avoid external-package confinement failures by mounting SDK under `/usr/local/include/macsdk`
+- [x] Add link-only `-fuse-ld=lld` + shim injection (avoid `-Werror` unused-flag errors)
+- [x] Relax `-Werror=unguarded-availability-new` by default with an env override
+- [x] Port x86-64 Mach-O trap-site fix to Blood 0.0.21 and 0.0.23 (patches in `patches/`)
+- [x] Document ARC clang-19/20 crash workaround (compound literal struct assignment -> memset)
+- [x] Ad-hoc codesign output on the Mac; document pagesize 4096 for `.app` bundles
+- [x] Bundled `examples/hello` smoke test
+- [x] Document hardware/OS limits (MetalRT, Apple GPU matrix ops/MSL 3.2/MTLResidencySet, CUDA)
+- [ ] Automate patched compiler + std-store build for Blood 0.0.21/0.0.23 in a script
+- [ ] End-to-end automated tests across representative project types
 
 ## Phase 1 — Reproducibility
 
 - [ ] Pin the Docker base image by digest (`ubuntu:24.04@sha256:...`) and Clang/lld package versions
-- [ ] Record SHA-256 of `blood-0.0.26-linux-x86_64.tar.gz` in a manifest file (currently only in
-      script/AGENTS defaults)
-- [ ] Support a pre-populated toolchain/tarball cache (`BLOOD_TOOLCHAIN_TARBALL`) to avoid
-      re-downloading 138 MB
-- [ ] Make SDK staging incremental (skip copy if unchanged) and avoid duplicating 563 MB on every
-      fresh `build/` directory
-- [ ] Test script from a clean checkout + empty `build/` directory
-- [ ] Add a `Makefile` or simple task runner (`make example`, `make clean`)
+- [ ] Record per-version Blood seed SHA-256 values in a manifest file
+- [ ] Add pre-populated toolchain tarball/SDK cache reuse (`BLOOD_TOOLCHAIN_TARBALL`,
+      `BLOOD_SDK_CACHE`) to avoid repeated downloads/copies
+- [ ] Make SDK staging incremental/hash-checked to avoid copying 300-900 MB repeatedly
+- [ ] Add a `Makefile` or task runner (`make example`, `make fetch-sdk`, `make clean`)
+- [ ] Test script from a clean checkout + empty `build/` directory in CI/Docker
 
 ## Phase 2 — Less patching / deeper correctness
 
-- [ ] **Build a patched Blood compiler instead of patching Mach-O after linking.**
-      Patch `compiler/codegen/target_profile.blood` and `compiler/drive_core/toolchain/link_apple.blood`
-      to allow a `13.0` deployment floor for `macos-x64`, build Blood itself from the Linux seed,
-      and cross-compile without the binary post-processing step.
-- [ ] Investigate why `macos-x64` is marked cross-compile-only upstream and which paths are
-      untested (e.g. x86_64 native asm park path, TLS roots, crash unwinding).
+- [ ] **Automate patched Blood compiler builds** for 0.0.21/0.0.23:
+  download source tag, apply `patches/`, build `--dev` (or release with RAM guard), build
+  `--std-store`, wire resulting compiler/store into `build-in-docker.sh` via env
+- [ ] Investigate whether Blood 0.0.24 already has the x86-64 Mach-O trap-site fix; update
+      `patches/README.md`
 - [ ] Harden the shim:
-  - [ ] Match `os_sync_wait_on_address*` semantics exactly (return values for mismatch, `EINTR`,
-        `ETIMEDOUT`, invalid `size`/flags)
-  - [ ] Validate `size == 4` and reject unsupported flags with `EINVAL`
+  - [ ] Match `os_sync_wait_on_address*` semantics exactly (mismatch, `EINTR`, `ETIMEDOUT`, flags)
+  - [ ] Validate `size == 4` / unsupported flags
   - [ ] Test wake-one vs wake-all races, timeout precision, spurious wakeups
-  - [ ] Test process-shared vs private waits if Blood ever uses shared waits
-- [ ] Check whether `__ulock_wake` needs `ULF_NO_ERRNO` or different return-value translation
-- [ ] Audit all imported symbols of a built binary against macOS 13's `libSystem` exports
-      (e.g. `nm -u` / `dyld_info -imports` + SDK `.tbd` check)
-- [ ] Explore supporting macOS 12 (Monterey) if `__ulock_wait2` is available there
+  - [ ] Thread-safety of `__isPlatformVersionAtLeast` version cache (benign race today)
+- [ ] Audit sibling APIs in Blood std for other macOS 14.4+/15+ symbols on Darwin targets
+- [ ] Evaluate lowering the wrapper target for projects that use newer Swift/Metal APIs (already
+      disabled availability errors; runtime guards still required)
+- [ ] Optionally provide an automated check of imported symbols against a macOS 13 `.tbd` set
 
 ## Phase 3 — Testing and validation
 
 - [ ] Add example programs covering:
   - [ ] threads / channels / timed waits (exercises the `os_sync` shim)
   - [ ] HTTPS fetch (TLS roots path via Security/CoreFoundation dlsym)
-  - [ ] local HTTP server (`serve`-style workloads)
-  - [ ] PDF / Office / document parsing (large code paths)
-  - [ ] `blood check` / `blood lint` / `blood test` compatibility smoke
-- [ ] Add `scripts/verify-binary.sh` that checks `file`, `otool -l`, `codesign -dv`, and runs a
+  - [ ] local HTTP server
+  - [ ] WebAssembly target (needs `wasm-ld` in the image; document/verify)
+  - [ ] AppKit/CoreText/Metal GUI app bundle
+- [ ] Add `scripts/verify-binary.sh` checking `file`, `otool -l`, `codesign -dv`, and running a
       smoke command
-- [ ] Compare behavior against the official arm64 macOS build on the same inputs where possible
-- [ ] Document performance on Intel hardware (compile time, binary startup, crawl/scrape speed)
-- [ ] Optional CI: GitHub Actions can only build, not run on macOS 13 Intel; consider a self-hosted
-      Intel Mac runner or a macOS 13 VM runner for smoke tests
+- [ ] Compare behavior against official arm64 macOS builds where possible
+- [ ] Document performance/limits on Intel hardware and known GPU-gated features
 
 ## Phase 4 — Packaging and distribution
 
-- [ ] Decide whether to keep the binary thin `x86_64` or attempt a universal binary by also
-      cross-compiling `macos-arm64` from the Linux host and combining with `lipo`
-- [ ] Investigate macOS Gatekeeper / quarantine handling for distributed binaries
-- [ ] Add release workflow: tag → build example → attach artifact + checksums
-- [ ] Add license/notice files if a shim is distributed (shim itself is original code)
+- [ ] Decide whether to keep thin `x86_64` or attempt universal binaries
+- [ ] Document Gatekeeper/quarantine handling for distributed binaries
+- [ ] Add app-bundle packaging helper (Info.plist template, icon, codesign `--pagesize 4096`)
+- [ ] Add release workflow: tag -> build example -> attach artifact + checksums
 
 ## Phase 5 — Upstream / maintenance
 
-- [ ] Open an upstream Blood issue/PR for macOS x64 host support or older macOS floor
-- [ ] Track Blood releases: update `BLOOD_VERSION`, `BLOOD_SEED_SHA256`, and check whether the
-      `os_sync_*` shim is still needed
+- [ ] Open upstream Blood issues/PRs for macOS x64 host support or older macOS floor
+- [ ] Track Blood releases: update seed checksums, SDK defaults, and whether shims are still needed
 - [ ] Track Xcode CLT SDK versions and default `BLOOD_SDK_VERSION`
 - [ ] Remove workarounds once upstream Blood supports Intel macOS or a lower deployment target
 
 ## Open questions
 
-- Does any Blood code path call other macOS 14.4+ symbols (e.g. `os_sync_*` via direct asm
-  intrinsics on x86_64, or new `std` capabilities discovered by dlsym)?
-- How should failures be surfaced if the program imports a symbol absent on macOS 13?
-- Is it better to patch the compiler's minimum OS or post-process the Mach-O load commands?
-- Can the shim be replaced by compiling Blood's std with a compatibility macro / feature flag?
+- Which macOS 13 runtime features are missing in modern Blood `pkg/ui`/GPU apps beyond the known
+  unreachable Metal/GPU-gated paths?
+- Should the wrapper default to a newer SDK (15.0) or only use it when requested?
+- How to handle Blood projects pinning toolchains older than 0.0.21 or newer versions needing
+  syntax incompatible with the old compiler?
+- Can the trap-site fix be applied without rebuilding std by post-processing IR for small projects?

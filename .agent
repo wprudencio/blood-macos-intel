@@ -6,7 +6,10 @@ Read `AGENTS.md` before building or modifying anything here.
 Quick summary:
 
 - Build with `./scripts/build-in-docker.sh <blood-project-dir> <output-binary> [entry]`.
-- Docker is the Linux build host only; the resulting Mach-O x86_64 binary runs natively on the
-  Intel Mac (macOS 13).
-- Keep this repo generic: no application-specific names or artifacts.
+- Build image uses Ubuntu 24.04 + Clang 20 + LLD 20 (`#embed` support).
+- The macOS SDK is mounted at `/usr/local/include/macsdk` to satisfy Blood 0.0.25+
+  external-package confinement.
+- The shim provides `os_sync_*` and `__isPlatformVersionAtLeast` for macOS 13.
+- Older Blood compilers (`0.0.21`/`0.0.23`) need the trap-site patches in `patches/`
+  and a rebuilt compiler/std-store.
 - See `AGENTS.md` for build internals, constraints, and the verification checklist.

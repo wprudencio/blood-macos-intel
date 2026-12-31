@@ -1,0 +1,108 @@
+--- a/compiler/codegen/sites.blood
++++ b/compiler/codegen/sites.blood
+@@ -24,6 +24,22 @@
+ /// A site record is four-byte aligned: every word is an `i32` PC-relative distance.
+ pub const SITE_RECORD_ALIGN: u64 = 4
+ 
++/// Sentinel `fn_off` word meaning the owner's blame-string pointer follows the `i32` header instead
++/// of sitting at `site + fn_off`. A real relative offset is never zero because offset 0 holds
++/// `fn_off` itself.
++priv const SITE_FN_OFF_ABS: i32 = 0
++
++/// Byte offset of the trailing owner `ptr` in an unlocated [[SITE_FN_OFF_ABS]] record
++/// (`{ i32, i32, ptr }`, 16 bytes).
++priv const SITE_ABS_FN_PTR_OFF_UNLOCATED: u64 = 8
++
++/// Byte offset of the trailing owner `ptr` in a located [[SITE_FN_OFF_ABS]] record
++/// (`{ i32, i32, i32, i32, ptr }`, 24 bytes, 4-byte zero pad at offset 12).
++priv const SITE_ABS_FN_PTR_OFF_LOCATED: u64 = 16
++
++/// Alignment of a [[SITE_FN_OFF_ABS]] site record (64-bit trailing `ptr`).
++priv const SITE_ABS_RECORD_ALIGN: u64 = 8
++
+ /// The expression word a site writes: the expression id, or [[SITE_EXPR_NONE]]. Only a value that
+ /// fits the positive `i32` range passes, so no id can wrap onto the negative word
+ /// [[SITE_LOCATED_EXPR]] reads as a located record's third word (or collide with
+--- a/compiler/llvm/runtime/trap_sites.blood
++++ b/compiler/llvm/runtime/trap_sites.blood
+@@ -158,6 +158,15 @@
+     (link, local)
+ }
+ 
++/// Whether `target` emits [[SITE_FN_OFF_ABS]] plus a trailing owner `ptr` instead of a PC-relative
++/// `owner - site` subtraction. x86-64 Mach-O rejects `A - B` when `A` is undefined in the object,
++/// and function shards declare `@.fn_*` blame strings as `external hidden` (defined in the entry
++/// or metadata unit so body objects stay independent of function labels).
++priv fn site_uses_abs_owner(target: LlvmTarget) -> bool {
++    let p = target_profile(target)
++    p.obj_format is .MachO && p.arch is .X86_64
++}
++
+ /// Shared anonymous trap-site symbol emitted under `LocateMode.Strip`.
+ pub const ANON_SITE_SYM: str = "@.site_anon"
+ /// Shared anonymous blame-function-name symbol emitted under `LocateMode.Strip`.
+@@ -215,8 +224,13 @@
+     let expr_word: i32 = site_expr_word(expr)
+     let sym = site_symbol(owner, expr_word)
+     if trap_has_site_key(mut t, sym) { return sym }
+-    let (link, local) = site_row_linkage(target)
+-    trap_push_site(mut t, global_row(sym, "$sym = $link constant { i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr $owner to i64), i64 ptrtoint (ptr $sym to i64)) to i32), i32 $expr_word }, align 4\n", local))
++    if site_uses_abs_owner(target) {
++        let (link, local) = site_row_linkage(target)
++        trap_push_site(mut t, global_row(sym, "$sym = $link constant { i32, i32, ptr } { i32 $SITE_FN_OFF_ABS, i32 $expr_word, ptr $owner }, align $SITE_ABS_RECORD_ALIGN\n", local))
++    } else {
++        let (link, local) = site_row_linkage(target)
++        trap_push_site(mut t, global_row(sym, "$sym = $link constant { i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr $owner to i64), i64 ptrtoint (ptr $sym to i64)) to i32), i32 $expr_word }, align 4\n", local))
++    }
+     sym
+ }
+ 
+@@ -241,8 +255,14 @@
+     }
+     let sym = located_site_symbol(owner, loc_hex)
+     if !trap_has_site_key(mut t, sym) {
+-        let (link, local) = site_row_linkage(target)
+-        trap_push_site(mut t, global_row(sym, "$sym = $link constant { i32, i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr $owner to i64), i64 ptrtoint (ptr $sym to i64)) to i32), i32 $SITE_LOCATED_EXPR, i32 trunc (i64 sub (i64 ptrtoint (ptr $loc_sym to i64), i64 ptrtoint (ptr $sym to i64)) to i32) }, align 4\n", local))
++        let loc_off = "i32 trunc (i64 sub (i64 ptrtoint (ptr $loc_sym to i64), i64 ptrtoint (ptr $sym to i64)) to i32)"
++        if site_uses_abs_owner(target) {
++            let (link, local) = site_row_linkage(target)
++            trap_push_site(mut t, global_row(sym, "$sym = $link constant { i32, i32, i32, i32, ptr } { i32 $SITE_FN_OFF_ABS, i32 $SITE_LOCATED_EXPR, $loc_off, i32 0, ptr $owner }, align $SITE_ABS_RECORD_ALIGN\n", local))
++        } else {
++            let (link, local) = site_row_linkage(target)
++            trap_push_site(mut t, global_row(sym, "$sym = $link constant { i32, i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr $owner to i64), i64 ptrtoint (ptr $sym to i64)) to i32), i32 $SITE_LOCATED_EXPR, $loc_off }, align 4\n", local))
++        }
+     }
+     if t.idx.loc_owner != owner {
+         t.idx.loc_syms.clear()
+@@ -256,7 +276,7 @@
+ /// Inline site decoder: loads `%fn_name_<id>`, computes `#<12-lowercase-hex>`-trimmed `%fn_len_<id>`,
+ /// loads `%expr_id_<id>`, and resolves `%is_loc_<id>` / `%loc_ptr_<id>` when `expr_id == -2`.
+ priv fn push_site_decode_ir(mut out: str, id: str, site: str) {
+-    out.push("%fn_off_$id = load volatile i32, ptr $site, align 4\n%fn_name_$id = getelementptr i8, ptr $site, i32 %fn_off_$id\n%exp_$id = getelementptr inbounds { i32, i32 }, ptr $site, i64 0, i32 1\n%expr_id_$id = load volatile i32, ptr %exp_$id, align 4\nbr label %sd_in_$id\nsd_in_$id:\nbr label %slen_h_$id\nslen_h_$id:\n%slen_i_$id = phi i64 [ 0, %sd_in_$id ], [ %slen_n_$id, %slen_b_$id ]\n%slen_p_$id = getelementptr inbounds i8, ptr %fn_name_$id, i64 %slen_i_$id\n%slen_c_$id = load i8, ptr %slen_p_$id, align 1\n%slen_z_$id = icmp eq i8 %slen_c_$id, 0\nbr i1 %slen_z_$id, label %slen_d_$id, label %slen_b_$id\nslen_b_$id:\n%slen_n_$id = add i64 %slen_i_$id, 1\nbr label %slen_h_$id\nslen_d_$id:\n%gt13_$id = icmp ugt i64 %slen_i_$id, 13\n%trim_$id = sub i64 %slen_i_$id, 13\nbr i1 %gt13_$id, label %chk_h_$id, label %fn_d_$id\nchk_h_$id:\n%hp_$id = getelementptr inbounds i8, ptr %fn_name_$id, i64 %trim_$id\n%hc_$id = load i8, ptr %hp_$id, align 1\n%ish_$id = icmp eq i8 %hc_$id, 35\nbr i1 %ish_$id, label %hx_l_$id, label %fn_d_$id\nhx_l_$id:\n%hxi_$id = phi i64 [ 1, %chk_h_$id ], [ %hxn_$id, %hx_ok_$id ]\n%hxd_$id = icmp ugt i64 %hxi_$id, 12\nbr i1 %hxd_$id, label %fn_d_$id, label %hx_b_$id\nhx_b_$id:\n%hxo_$id = add i64 %trim_$id, %hxi_$id\n%hxp_$id = getelementptr inbounds i8, ptr %fn_name_$id, i64 %hxo_$id\n%hxc_$id = load i8, ptr %hxp_$id, align 1\n%hxd0_$id = sub i8 %hxc_$id, 48\n%isd_$id = icmp ult i8 %hxd0_$id, 10\n%hxa0_$id = sub i8 %hxc_$id, 97\n%isaf_$id = icmp ult i8 %hxa0_$id, 6\n%ishx_$id = or i1 %isd_$id, %isaf_$id\nbr i1 %ishx_$id, label %hx_ok_$id, label %fn_d_$id\nhx_ok_$id:\n%hxn_$id = add i64 %hxi_$id, 1\nbr label %hx_l_$id\nfn_d_$id:\n%ktrim_$id = phi i1 [ false, %slen_d_$id ], [ false, %chk_h_$id ], [ true, %hx_l_$id ], [ false, %hx_b_$id ]\n%fnl64_$id = select i1 %ktrim_$id, i64 %trim_$id, i64 %slen_i_$id\n%fn_len_$id = trunc i64 %fnl64_$id to i32\n%is_loc_$id = icmp eq i32 %expr_id_$id, $SITE_LOCATED_EXPR\nbr i1 %is_loc_$id, label %loc_y_$id, label %loc_d_$id\nloc_y_$id:\n%locp_$id = getelementptr inbounds { i32, i32, i32 }, ptr $site, i64 0, i32 2\n%loco_$id = load volatile i32, ptr %locp_$id, align 4\n%locs_$id = getelementptr i8, ptr $site, i32 %loco_$id\nbr label %loc_d_$id\nloc_d_$id:\n%loc_ptr_$id = phi ptr [ %locs_$id, %loc_y_$id ], [ null, %fn_d_$id ]\n")
++    out.push("%fn_off_$id = load volatile i32, ptr $site, align 4\n%exp_$id = getelementptr inbounds { i32, i32 }, ptr $site, i64 0, i32 1\n%expr_id_$id = load volatile i32, ptr %exp_$id, align 4\n%is_loc_$id = icmp eq i32 %expr_id_$id, $SITE_LOCATED_EXPR\n%fn_abs_$id = icmp eq i32 %fn_off_$id, $SITE_FN_OFF_ABS\nbr i1 %fn_abs_$id, label %fn_a_$id, label %fn_r_$id\nfn_a_$id:\n%fn_po_$id = select i1 %is_loc_$id, i64 $SITE_ABS_FN_PTR_OFF_LOCATED, i64 $SITE_ABS_FN_PTR_OFF_UNLOCATED\n%fn_pp_$id = getelementptr inbounds i8, ptr $site, i64 %fn_po_$id\n%fn_ap_$id = load volatile ptr, ptr %fn_pp_$id, align $SITE_ABS_RECORD_ALIGN\nbr label %sd_in_$id\nfn_r_$id:\n%fn_rp_$id = getelementptr i8, ptr $site, i32 %fn_off_$id\nbr label %sd_in_$id\nsd_in_$id:\n%fn_name_$id = phi ptr [ %fn_ap_$id, %fn_a_$id ], [ %fn_rp_$id, %fn_r_$id ]\nbr label %slen_h_$id\nslen_h_$id:\n%slen_i_$id = phi i64 [ 0, %sd_in_$id ], [ %slen_n_$id, %slen_b_$id ]\n%slen_p_$id = getelementptr inbounds i8, ptr %fn_name_$id, i64 %slen_i_$id\n%slen_c_$id = load i8, ptr %slen_p_$id, align 1\n%slen_z_$id = icmp eq i8 %slen_c_$id, 0\nbr i1 %slen_z_$id, label %slen_d_$id, label %slen_b_$id\nslen_b_$id:\n%slen_n_$id = add i64 %slen_i_$id, 1\nbr label %slen_h_$id\nslen_d_$id:\n%gt13_$id = icmp ugt i64 %slen_i_$id, 13\n%trim_$id = sub i64 %slen_i_$id, 13\nbr i1 %gt13_$id, label %chk_h_$id, label %fn_d_$id\nchk_h_$id:\n%hp_$id = getelementptr inbounds i8, ptr %fn_name_$id, i64 %trim_$id\n%hc_$id = load i8, ptr %hp_$id, align 1\n%ish_$id = icmp eq i8 %hc_$id, 35\nbr i1 %ish_$id, label %hx_l_$id, label %fn_d_$id\nhx_l_$id:\n%hxi_$id = phi i64 [ 1, %chk_h_$id ], [ %hxn_$id, %hx_ok_$id ]\n%hxd_$id = icmp ugt i64 %hxi_$id, 12\nbr i1 %hxd_$id, label %fn_d_$id, label %hx_b_$id\nhx_b_$id:\n%hxo_$id = add i64 %trim_$id, %hxi_$id\n%hxp_$id = getelementptr inbounds i8, ptr %fn_name_$id, i64 %hxo_$id\n%hxc_$id = load i8, ptr %hxp_$id, align 1\n%hxd0_$id = sub i8 %hxc_$id, 48\n%isd_$id = icmp ult i8 %hxd0_$id, 10\n%hxa0_$id = sub i8 %hxc_$id, 97\n%isaf_$id = icmp ult i8 %hxa0_$id, 6\n%ishx_$id = or i1 %isd_$id, %isaf_$id\nbr i1 %ishx_$id, label %hx_ok_$id, label %fn_d_$id\nhx_ok_$id:\n%hxn_$id = add i64 %hxi_$id, 1\nbr label %hx_l_$id\nfn_d_$id:\n%ktrim_$id = phi i1 [ false, %slen_d_$id ], [ false, %chk_h_$id ], [ true, %hx_l_$id ], [ false, %hx_b_$id ]\n%fnl64_$id = select i1 %ktrim_$id, i64 %trim_$id, i64 %slen_i_$id\n%fn_len_$id = trunc i64 %fnl64_$id to i32\nbr i1 %is_loc_$id, label %loc_y_$id, label %loc_d_$id\nloc_y_$id:\n%locp_$id = getelementptr inbounds { i32, i32, i32 }, ptr $site, i64 0, i32 2\n%loco_$id = load volatile i32, ptr %locp_$id, align 4\n%locs_$id = getelementptr i8, ptr $site, i32 %loco_$id\nbr label %loc_d_$id\nloc_d_$id:\n%loc_ptr_$id = phi ptr [ %locs_$id, %loc_y_$id ], [ null, %fn_d_$id ]\n")
+ }
+ 
+ pub fn merge_traps(mut t: TrapSiteTable, move from: TrapSiteTable) {
+--- a/std/rt/buf.blood
++++ b/std/rt/buf.blood
+@@ -4575,13 +4575,18 @@
+ priv fn prof_site_decode(site: u64) -> (u64, u64, u64, u64, i32) {
+     if site == 0u64 || (site & 1u64) != 0u64 { return (0u64, 0u64, 0u64, 0u64, 0i32) }
+     let fn_off: i32 = diag_u32(site, 0u64).to_i32();
+-    let fn_ptr: u64 = site + fn_off.to_i64().to_u64();
++    let expr_id: i32 = diag_u32(site, 4u64).to_i32();
++    let fn_ptr: u64 = if fn_off == 0i32 {
++        let ptr_off: u64 = if expr_id == SITE_LOCATED { 16u64 } else { 8u64 };
++        rt_load_u64(site, ptr_off)
++    } else {
++        site + fn_off.to_i64().to_u64()
++    };
+     let fn_scan: u64 = PROF_FIELD_MAX + 13u64;
+     let raw_fn_len: u64 = prof_cstr_len_bounded(fn_ptr, fn_scan);
+     let fn_at_nul: bool = raw_fn_len < fn_scan || (fn_ptr != 0u64 && rt_load_u8(fn_ptr, raw_fn_len) == 0u8);
+     let fn_trimmed: u64 = if fn_at_nul { prof_trim_fn_hash(fn_ptr, raw_fn_len) } else { raw_fn_len };
+     let fn_len: u64 = prof_utf8_fit_len(fn_ptr, fn_trimmed, PROF_FIELD_MAX);
+-    let expr_id: i32 = diag_u32(site, 4u64).to_i32();
+     if expr_id == SITE_LOCATED {
+         let loc_off: i32 = diag_u32(site, 8u64).to_i32();
+         let loc_ptr: u64 = site + loc_off.to_i64().to_u64();
